@@ -130,6 +130,33 @@ explain_registration_failure() {
     log "   如需免费版：删除 ${WARP_SETTINGS_FILE} 里的 \"organization\" 字段（或清空该目录）后重启容器。"
 }
 
+# 客户端是"先把 organization 写进 settings.json，再发注册请求"，注册失败也不回滚。
+# 于是失败一次之后所有 registration new 都走团队注册（只写配置、不产生注册、要浏览器授权），
+# 自愈永远失败、日志里只剩"注册超时"，真实原因被组织字段挡住。
+# 这里在确认没有注册之后把残留字段摘掉，让下一轮回到免费版流程。
+# 注意：warp-svc 把设置缓存在内存里并会在之后覆写文件，运行中改文件无效（实测会被写回）。
+# 所以必须先改文件、再 SIGKILL 掉 daemon 让它重启读盘；优雅退出会用旧值覆写。
+force_clear_registration_org() {
+    local org
+    org=$(registration_org)
+    [ -n "$org" ] || return 0
+    has_registration && return 0
+
+    log "🧹 清除残留的团队配置 organization=${org}（注册已失败且无有效注册）"
+    sed -i -E 's/"organization": *"[^"]*",//; s/, *"organization": *"[^"]*"//' "$WARP_SETTINGS_FILE" 2>/dev/null || return 1
+    if ! grep -q '"organization"' "$WARP_SETTINGS_FILE" 2>/dev/null; then
+        log "✅ 已从 ${WARP_SETTINGS_FILE} 移除 organization"
+    else
+        log "⚠️ organization 未能移除，请手动检查 ${WARP_SETTINGS_FILE}"
+        return 1
+    fi
+
+    pkill -9 -x warp-svc 2>/dev/null || true
+    sleep 3
+    wait_for_warp_cli 60 || log "⚠️ warp-svc 重启后 warp-cli 未就绪，等待下一轮检测"
+    return 0
+}
+
 acquire_warp_lock() {
     local timeout="${1:-30}"
     local elapsed=0
