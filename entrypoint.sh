@@ -4,7 +4,7 @@ LOG_DIR="/var/log/warp-gost"
 LOG_FILE="$LOG_DIR/entrypoint.log"
 WARP_CLI_TIMEOUT="${WARP_CLI_TIMEOUT:-60}"
 WARP_REGISTRATION_TIMEOUT="${WARP_REGISTRATION_TIMEOUT:-60}"
-WARP_CONNECT_TIMEOUT="${WARP_CONNECT_TIMEOUT:-180}"
+WARP_CONNECT_TIMEOUT="${WARP_CONNECT_TIMEOUT:-60}"
 
 source /usr/local/bin/warp-common.sh
 
@@ -20,6 +20,10 @@ ln -sf /usr/local/bin/vhwarp.sh /usr/bin/vhwarp 2>/dev/null
 ln -sf /usr/local/bin/gost-setup.sh /usr/bin/gost-setup 2>/dev/null
 ln -sf /usr/local/bin/log-monitor.sh /usr/bin/log-monitor 2>/dev/null
 ln -sf /usr/local/bin/health-check.sh /usr/bin/health-check 2>/dev/null
+
+# PID 1 启动时清掉上一轮遗留的注册锁：/run 属于容器文件系统，restart 会保留，
+# 而此刻还没有任何合法持有者（health-check 尚未启动）。
+rm -rf "$WARP_LOCK_DIR" 2>/dev/null || true
 
 if [ ! -e /dev/net/tun ]; then
     mkdir -p /dev/net
@@ -77,8 +81,6 @@ else
     log "⚠️ warp-cli 未就绪，跳过自动配置，代理将暂时使用直连"
 fi
 
-/usr/local/bin/gost-setup.sh start
-
 connect_warp() {
     local attempt delay
     for attempt in 1 2 3; do
@@ -108,16 +110,18 @@ if [ "$warp_cli_available" = true ]; then
     elif acquire_warp_lock 30; then
         if ! has_registration; then
             log "🆕 未注册，自动注册免费版..."
-            if ! warp-cli --accept-tos tunnel protocol set MASQUE >> "$LOG_FILE" 2>&1; then
-                log "⚠️ MASQUE 协议设置失败"
-            fi
             if ! warp-cli --accept-tos registration new >> "$LOG_FILE" 2>&1; then
                 log "⚠️ registration new 命令失败"
             fi
             if wait_for_registration "$WARP_REGISTRATION_TIMEOUT"; then
                 log "✅ 免费版注册完成"
+                # 顺序很重要：没有注册时 set 协议必然报 Missing registration
+                if ! apply_masque_protocol >> "$LOG_FILE" 2>&1; then
+                    log "⚠️ MASQUE 协议设置失败，将沿用 network policy 默认协议"
+                fi
             else
                 log "⚠️ 注册超时，代理将暂时使用直连，健康检测稍后重试"
+                explain_registration_failure
             fi
         else
             log "⚡ 检测到现有 $(get_account_type) 注册"
@@ -135,6 +139,15 @@ if [ "$warp_cli_available" = true ]; then
     else
         log "⚠️ 无法取得 WARP 操作锁，跳过自动配置"
     fi
+fi
+
+# 代理端口只在 WARP 真正连上之后再开放。FAIL_CLOSED=1（默认）时，
+# 连不上就干脆不监听：客户端立刻收到 connection refused，
+# 而不是在不知情的情况下走宿主直连（旧行为是 fail-open）。
+if fail_closed_enabled && ! is_warp_connected; then
+    log "🔒 FAIL_CLOSED=1：WARP 未连通，代理端口保持关闭（不会静默走直连）"
+else
+    /usr/local/bin/gost-setup.sh start || log "⚠️ GOST 启动失败，交由健康检测重试"
 fi
 
 log "📋 正在启动日志监控..."
@@ -156,13 +169,42 @@ echo "  1) WARP 免费版 (MASQUE)"
 echo "  2) Teams / Zero Trust"
 echo "  3) WARP+ (License Key)"
 echo ""
-echo "  🌐 SOCKS5/HTTP: 主机IP:1111"
+echo "  🌐 SOCKS5/HTTP: 127.0.0.1:${PROXY_PORT} (默认仅本机)"
 echo "  ⚠️  首次配置可能需等待 3 分钟，请耐心等待"
 echo "========================================"
 echo ""
 
 log "✅ 日志监控已启动"
 log "✅ 健康检测已启动"
+
+# PID 1 是 bash：必须自己接管 SIGTERM/SIGINT，否则 docker stop 只能打满
+# grace period 再 SIGKILL，warp-svc/gost 会被硬杀，路由与 DNS 状态来不及清理。
+SHUTDOWN=0
+on_signal() {
+    [ "$SHUTDOWN" = 1 ] && return
+    SHUTDOWN=1
+    log "🛑 收到 SIG$1，开始优雅停止"
+    # 先停看护进程，避免它们在我们退出时又把服务拉起来
+    pkill -TERM -f "health-check.sh" 2>/dev/null || true
+    pkill -TERM -f "log-monitor.sh" 2>/dev/null || true
+    sleep 1
+    /usr/local/bin/gost-setup.sh stop > /dev/null 2>&1 || true
+    warp-cli --accept-tos disconnect > /dev/null 2>&1 || true
+    if [ -n "${WARP_PID:-}" ] && kill -0 "$WARP_PID" 2>/dev/null; then
+        kill -TERM "$WARP_PID" 2>/dev/null || true
+        local i=0
+        while [ "$i" -lt 10 ] && kill -0 "$WARP_PID" 2>/dev/null; do
+            sleep 0.5
+            i=$((i + 1))
+        done
+        kill -KILL "$WARP_PID" 2>/dev/null || true
+    fi
+    pkill -KILL -x gost 2>/dev/null || true
+    log "✅ 已停止"
+    exit 0
+}
+trap 'on_signal TERM' TERM
+trap 'on_signal INT' INT
 
 # PID 1 监督循环：warp-svc 崩溃或被健康检测主动重启（内存回收）后自动拉起，
 # 容器不再因为 warp-svc 退出而整体退出。
@@ -171,6 +213,7 @@ svc_restart_delay=5
 while true; do
     wait "$WARP_PID"
     rc=$?
+    [ "$SHUTDOWN" = 1 ] && exit 0
     log "⚠️ warp-svc 已退出 (exit=${rc})，${svc_restart_delay} 秒后自动重启"
     sleep "$svc_restart_delay"
     start_warp_svc
