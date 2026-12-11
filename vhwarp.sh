@@ -104,15 +104,18 @@ echo "📡 协议: MASQUE"
     fi
     log "开始配置 WARP Free"
 
-    warp-cli --accept-tos tunnel protocol set MASQUE > /dev/null 2>&1
-    sleep 2
-
     warp-cli --accept-tos registration new > /dev/null 2>&1
     if ! wait_for_registration; then
         echo "❌ 注册失败"
         log "WARP Free 注册失败"
         finish_configuration
         return 1
+    fi
+
+    # set 协议必须在注册之后，否则报 Missing registration
+    if ! apply_masque_protocol > /dev/null 2>&1; then
+        echo "⚠️ MASQUE 协议设置失败，将沿用默认隧道协议"
+        log "MASQUE 协议设置失败"
     fi
 
     warp-cli --accept-tos mode warp+doh > /dev/null 2>&1
@@ -129,7 +132,7 @@ echo "📡 协议: MASQUE"
         echo ""
         echo "🔍 检查 GOST 代理..."
         if /usr/local/bin/gost-setup.sh start; then
-            echo "✅ GOST 代理已启动，端口: 1111"
+            echo "✅ GOST 代理已启动，端口: ${PROXY_PORT}"
         else
             echo "❌ GOST 代理启动失败"
         fi
@@ -201,7 +204,7 @@ configure_teams() {
         echo ""
         echo "🔍 检查 GOST 代理..."
         if /usr/local/bin/gost-setup.sh start; then
-            echo "✅ GOST 代理已启动，端口: 1111"
+            echo "✅ GOST 代理已启动，端口: ${PROXY_PORT}"
         else
             echo "❌ GOST 代理启动失败"
         fi
@@ -279,7 +282,7 @@ configure_plus() {
         echo ""
         echo "🔍 检查 GOST 代理..."
         if /usr/local/bin/gost-setup.sh start; then
-            echo "✅ GOST 代理已启动，端口: 1111"
+            echo "✅ GOST 代理已启动，端口: ${PROXY_PORT}"
         else
             echo "❌ GOST 代理启动失败"
         fi
@@ -313,7 +316,7 @@ show_status() {
     fi
     echo ""
     if pgrep -x "gost" > /dev/null; then
-        echo "✅ GOST 代理: 运行中（端口 1111）"
+        echo "✅ GOST 代理: 运行中（端口 ${PROXY_PORT}）"
     else
         echo "⭕ GOST 代理: 已停止"
     fi
@@ -379,14 +382,14 @@ echo "========================================"
                 read -p "请输入 PushDeer PushKey: " new_key
                 if [ -n "$new_key" ]; then
                     echo "$new_key" > "$pushkey_file"
+                    chmod 600 "$pushkey_file" 2>/dev/null || true
                     echo "📥 PushKey 已保存。"
                     echo "📨 正在发送测试通知..."
-                    local encoded_title
-                    encoded_title=$(echo -n "vh-warp 已就绪" | python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read()))" 2>/dev/null || echo "vh-warp")
-                    local encoded_body
-                    encoded_body=$(echo -n "PushDeer 通知已成功配置！$'\n'从现在开始，WARP 每次断线、重连、急救我都会第一时间告诉你！$'\n'$'\n'祝你网络永不断线！" | python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read()))" 2>/dev/null || echo "configured")
-                    curl -s --max-time 10 "https://api2.pushdeer.com/message/push?pushkey=${new_key}&text=${encoded_title}&desp=${encoded_body}" > /dev/null 2>&1
-                    echo "📨 测试通知已发送！"
+                    if pushdeer_send "vh-warp 已就绪" "$(printf 'PushDeer 通知已成功配置！\n从现在开始，WARP 每次断线、重连、急救我都会第一时间告诉你！\n\n祝你网络永不断线！')" "$new_key"; then
+                        echo "📨 测试通知已发送！"
+                    else
+                        echo "⚠️ 测试通知发送失败，请检查 PushKey 或容器网络"
+                    fi
                     log "PushDeer 已配置"
                 fi
                 read -p "按回车键继续..."
@@ -398,14 +401,11 @@ echo "========================================"
                 else
                     echo ""
                     echo "📨 正在发送测试通知..."
-                    local key
-                    key=$(cat "$pushkey_file")
-                    local test_title
-                    test_title=$(echo -n "测试通知" | python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read()))" 2>/dev/null || echo "test")
-                    local test_body
-                    test_body=$(echo -n "如果你收到这条消息，说明 PushDeer 工作正常！$'\n'$'\n'vh-warp 断线监控一切就绪！" | python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read()))" 2>/dev/null || echo "test ok")
-                    curl -s --max-time 10 "https://api2.pushdeer.com/message/push?pushkey=${key}&text=${test_title}&desp=${test_body}" > /dev/null 2>&1
-                    echo "📨 测试通知已发送！"
+                    if pushdeer_send "测试通知" "$(printf '如果你收到这条消息，说明 PushDeer 工作正常！\n\nvh-warp 断线监控一切就绪！')"; then
+                        echo "📨 测试通知已发送！"
+                    else
+                        echo "⚠️ 发送失败，请检查网络或 PushKey"
+                    fi
                 fi
                 read -p "按回车键继续..."
                 ;;
