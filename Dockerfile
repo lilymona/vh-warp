@@ -39,13 +39,14 @@ RUN ldconfig && \
     chmod +x /usr/local/bin/gost && rm /tmp/gost.tar.gz && \
     mkdir -p /var/log/warp-gost
 
-COPY entrypoint.sh vhwarp.sh gost-setup.sh log-monitor.sh health-check.sh warp-common.sh /usr/local/bin/
+COPY entrypoint.sh vhwarp.sh gost-setup.sh log-monitor.sh health-check.sh healthcheck.sh warp-common.sh /usr/local/bin/
 
 RUN chmod +x /usr/local/bin/entrypoint.sh \
     /usr/local/bin/vhwarp.sh \
     /usr/local/bin/gost-setup.sh \
     /usr/local/bin/log-monitor.sh \
     /usr/local/bin/health-check.sh \
+    /usr/local/bin/healthcheck.sh \
     /usr/local/bin/warp-common.sh && \
     which warp-cli && which warp-svc && which warp-diag && which gost && \
     echo "=== 构建验证通过 ===" && \
@@ -55,7 +56,8 @@ EXPOSE 1111
 
 ENV TZ=Asia/Shanghai
 
-HEALTHCHECK --interval=30s --timeout=12s --start-period=60s --retries=3 \
-    CMD curl -fsS --max-time 8 --socks5-hostname 127.0.0.1:1111 https://www.cloudflare.com/cdn-cgi/trace | grep -qE '^warp=(on|plus)$'
+# 只判断"代理端口能不能用"，WARP 状态由内部自愈策略处理并写入 warp-status.txt
+HEALTHCHECK --interval=30s --timeout=12s --start-period=300s --retries=3 \
+    CMD ["/usr/local/bin/healthcheck.sh"]
 
 CMD ["/usr/local/bin/entrypoint.sh"]
