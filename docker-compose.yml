@@ -3,8 +3,11 @@ services:
     image: uxiaohan/vh-warp:latest
     container_name: vh-warp
     restart: always
+    init: true
+    stop_grace_period: 15s
+    # 默认只绑宿主机回环，局域网共享请设 PROXY_HOST_BIND=0.0.0.0
     ports:
-      - "1111:1111"
+      - "${PROXY_HOST_BIND:-127.0.0.1}:1111:1111"
     cap_add:
       - NET_ADMIN
       - NET_RAW
@@ -13,6 +16,10 @@ services:
     sysctls:
       - net.ipv4.conf.all.src_valid_mark=1
     environment:
+      # 代理认证 user:pass（可选；共享时必须设置）
+      PROXY_AUTH: ${PROXY_AUTH:-}
+      # 1=WARP 未连通时不开代理端口（默认）；0=旧行为，会静默走直连
+      FAIL_CLOSED: ${FAIL_CLOSED:-1}
       HEALTH_CHECK_INTERVAL: ${HEALTH_CHECK_INTERVAL:-60}
       HEALTH_SOFT_FAILURES: ${HEALTH_SOFT_FAILURES:-3}
       HEALTH_FALLBACK_AFTER: ${HEALTH_FALLBACK_AFTER:-600}

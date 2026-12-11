@@ -2,3 +2,4 @@
 .headroom
 warp-data/
 logs/
+.DS_Store

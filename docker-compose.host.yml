@@ -1,0 +1,45 @@
+# 需要 UDP（QUIC/HTTP3、游戏、WebRTC）时用这份：
+#   docker compose -f docker-compose.host.yml up -d
+#
+# 为什么不能靠端口映射：gost 的 SOCKS5 UDP 中继是每次 ASSOCIATE 时新建的
+# 随机端口，绑定在容器自己的地址上（实测 172.17.0.2:52065）。
+# docker 只能把固定的 1111 映射出去，映射不到这个随机端口，
+# 所以桥接模式下 UDP 一定失败——不是"没开"，是架构上够不着。
+# 共享宿主机网络栈后这个随机端口就在本机网络上，客户端才能连上。
+services:
+  vh-warp:
+    image: uxiaohan/vh-warp:latest
+    container_name: vh-warp
+    restart: always
+    init: true
+    stop_grace_period: 15s
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+    environment:
+      PROXY_AUTH: ${PROXY_AUTH:-}
+      FAIL_CLOSED: ${FAIL_CLOSED:-1}
+      # host 网络下没有端口映射这一层，监听地址直接决定谁能连。
+      #   Linux 本机自用：127.0.0.1（默认，最安全）
+      #   局域网共享：0.0.0.0（必须同时设 PROXY_AUTH）
+      #   macOS + Kiri/Colima：填 0.0.0.0，客户端连虚拟机地址（见 README）
+      GOST_LISTEN: ${GOST_LISTEN:-127.0.0.1}
+      HEALTH_CHECK_INTERVAL: ${HEALTH_CHECK_INTERVAL:-60}
+      HEALTH_SOFT_FAILURES: ${HEALTH_SOFT_FAILURES:-3}
+      HEALTH_FALLBACK_AFTER: ${HEALTH_FALLBACK_AFTER:-600}
+      WARP_SVC_RSS_MAX_KB: ${WARP_SVC_RSS_MAX_KB:-196608}
+      GOST_RSS_MAX_KB: ${GOST_RSS_MAX_KB:-196608}
+    mem_limit: ${MEM_LIMIT:-512m}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    volumes:
+      - ./warp-data:/var/lib/cloudflare-warp
+      - ./logs:/var/log/warp-gost
