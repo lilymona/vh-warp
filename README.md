@@ -56,9 +56,9 @@ docker exec -it vh-warp vhwarp
   ╚██╗ ██╔╝██╔══██║       ██║███╗██║██╔══██║██╔══██╗██╔═══╝
    ╚████╔╝ ██║  ██║       ╚███╔███╔╝██║  ██║██║  ██║██║
     ╚═══╝  ╚═╝  ╚═╝        ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝
-  ─────────────────────────────────────────────────────────
+  ────────────────────────────────────────────────────
     ☁️  Cloudflare WARP Privacy · Network Acceleration
-  ─────────────────────────────────────────────────────────
+  ────────────────────────────────────────────────────
 
   +==============================================+
   |           vh-warp Config Tool               |
@@ -204,6 +204,20 @@ docker exec -it vh-warp vhwarp
 # → Select "5) Reset & Clean"
 ```
 
+### The tunnel stays in `Connecting`
+
+For Zero Trust (Teams) accounts the edge address is bound to the registration: every `Endpoints:` entry the daemon receives points at a single IP, with several ports. Overriding it with `warp-cli tunnel endpoint set <other-ip>:443` does not help — the client does dial the address you give it, but the handshake with a different edge fails and it loops `Connecting` → `Unable`. Measured on one host: the assigned `162.159.197.2` connected, `162.159.193.1` and `162.159.197.3` (same /24) never did.
+
+What the client does handle on its own: protocol racing between MASQUE and H2, and multiple ports on the assigned IP. If that single IP is blocked outright there is no IP-level failover — the tunnel cannot come up until the address is reachable again.
+
+If you do experiment with an override, remove it afterwards; it is persisted to `settings.json` and survives a container restart:
+
+```bash
+docker exec vh-warp warp-cli --accept-tos tunnel endpoint reset
+```
+
+Note that TCP reachability says nothing about this tunnel: MASQUE runs QUIC over UDP/443, so a probe on TCP/443 can time out while the tunnel works, and the daemon's own outside-tunnel TLS probes can log failures in the same situation. Judge health by `warp-cli status` and the egress `warp=on` field, not by TCP probes.
+
 ---
 
 ## 中文文档
@@ -261,9 +275,9 @@ docker exec -it vh-warp vhwarp
   ╚██╗ ██╔╝██╔══██║       ██║███╗██║██╔══██║██╔══██╗██╔═══╝
    ╚████╔╝ ██║  ██║       ╚███╔███╔╝██║  ██║██║  ██║██║
     ╚═══╝  ╚═╝  ╚═╝        ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝
-  ─────────────────────────────────────────────────────────
+  ────────────────────────────────────────────────────
     ☁️  Cloudflare WARP 隐私保护 · 网络加速
-  ─────────────────────────────────────────────────────────
+  ────────────────────────────────────────────────────
 
   +==============================================+
   |              vh-warp 配置工具                |
@@ -411,6 +425,20 @@ docker exec -it vh-warp warp-diag
 docker exec -it vh-warp vhwarp
 # → 选择 "5) 重置并清理配置"
 ```
+
+### 隧道一直停在 `Connecting`
+
+Zero Trust（Teams）账户的边缘地址与注册绑定：守护进程收到的每一条 `Endpoints:` 都指向同一个 IP 的多个端口。用 `warp-cli tunnel endpoint set <另一个IP>:443` 覆盖没有用——它确实会去拨你给的地址，但和别的边缘握手不成，结果是在 `Connecting` → `Unable` 之间循环。本机实测：分配到的 `162.159.197.2` 能连，`162.159.193.1` 和同 /24 的 `162.159.197.3` 都连不上。
+
+它自己能处理的是：MASQUE 与 H2 之间的协议竞速，以及同一 IP 上的多端口轮试。如果这个 IP 本身被整段封锁，没有 IP 级故障转移，只能等该地址恢复可达。
+
+如果确实做过覆盖实验，记得清掉——它会写进 `settings.json`，容器重启也不会自动消失：
+
+```bash
+docker exec vh-warp warp-cli --accept-tos tunnel endpoint reset
+```
+
+另外要注意，TCP 可达性对这个隧道没有参考价值：MASQUE 走 UDP/443 的 QUIC，TCP/443 探测超时时隧道可能完全正常，守护进程自己的 outside-tunnel TLS 探测也会在同样情况下报失败。判断健康请看 `warp-cli status` 和出口的 `warp=on`，不要用 TCP 探测。
 
 ---
 
