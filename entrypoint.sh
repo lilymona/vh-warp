@@ -104,16 +104,6 @@ connect_warp() {
 }
 
 if [ "$warp_cli_available" = true ]; then
-    # 可选：强制指定隧道端点。默认空 = 不覆盖，沿用 API 下发的端点。
-    # 只有在"默认端点被网络针对、同段另一个端口却可达"时才需要（例如 162.159.198.2:8095）。
-    if [ -n "${WARP_ENDPOINT:-}" ]; then
-        if warp-cli --accept-tos tunnel endpoint set "$WARP_ENDPOINT" >> "$LOG_FILE" 2>&1; then
-            log "🎯 已指定 WARP 端点: ${WARP_ENDPOINT}"
-        else
-            log "⚠️ WARP_ENDPOINT=${WARP_ENDPOINT} 设置失败，沿用 API 下发的端点"
-        fi
-    fi
-
     log "🔍 检测 WARP 注册状态..."
     if is_warp_connected; then
         log "🌐 WARP 已连接"
