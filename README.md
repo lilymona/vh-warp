@@ -79,14 +79,44 @@ docker exec -it vh-warp vhwarp
 
 ## 🌐 Proxy Usage
 
-Configure proxy on your LAN devices:
+By default the port is published to `127.0.0.1` only — nothing on your LAN (or the internet) can reach it:
 
 ```
-SOCKS5:  192.168.x.x:1111
-HTTP:    192.168.x.x:1111
+SOCKS5:  127.0.0.1:1111
+HTTP:    127.0.0.1:1111
 ```
 
-> Port 1111 is Mixed mode — same port supports both HTTP and SOCKS5, no need to differentiate protocol type on the client. UDP proxy is enabled, supporting QUIC/HTTP3, gaming, WebRTC, and more.
+Sharing it with other devices is an explicit opt-in, and should always come with credentials. Put this in `.env` next to the compose file:
+
+```bash
+PROXY_HOST_BIND=0.0.0.0     # publish on every host interface
+PROXY_AUTH=user:pass        # without it, anyone reaching the port uses your WARP egress
+```
+
+> `FAIL_CLOSED=1` (default): while WARP is not connected, the proxy port inside the container is closed, so nothing silently egresses through the host's own IP. Set `FAIL_CLOSED=0` for the previous fail-open behaviour.
+>
+> What the client actually sees in the default published-port setup: the host-side listener is held by Docker's (or Kiri's) port forwarder, not by gost, so `ss`/`lsof` still shows `LISTEN`. The request is aborted as soon as the forwarder finds no backend — measured `curl: (56) Proxy CONNECT aborted` after 0.17 s. That is *not* a TCP connection refused, and no traffic leaks. Do not judge health by "port is listening"; read `proxy_listening=` and `egress=` in `logs/warp-status.txt`.
+>
+> Port 1111 is Mixed mode — same port supports both HTTP and SOCKS5, no need to differentiate protocol type on the client.
+> **TCP only in this default (bridge) setup.** UDP relay needs host networking, see [UDP](#-udp-quic--http3--games) below for the reason and the one-line switch.
+
+## 🔌 UDP (QUIC / HTTP3 / games)
+
+SOCKS5 UDP relay **cannot work through a published port**. Each `UDP ASSOCIATE` creates a fresh relay socket on a random port bound to the container's own address (measured: `172.17.0.2:52065`). Docker maps the fixed `1111` and nothing else, so an external client is told to send datagrams to an address it cannot reach — that is why the old "UDP is enabled" claim never held up.
+
+Sharing the host network stack fixes it, because the random relay port then lives on the host network:
+
+```bash
+docker compose -f docker-compose.host.yml up -d
+```
+
+| Host | `GOST_LISTEN` | Client connects to |
+|---|---|---|
+| Linux (self use) | `127.0.0.1` (default) | `127.0.0.1:1111` |
+| Linux (LAN sharing) | `0.0.0.0` + `PROXY_AUTH` | `<host-ip>:1111` |
+| macOS + Kiri / Colima | `0.0.0.0` | the VM address (`192.168.64.2:1111` on Kiri) |
+
+UDP relay is enabled by gost's `udp=true`; the relay port is still random, so UDP only works for clients that can reach the host network directly — remote clients behind another NAT still will not get UDP.
 
 ## 💓 Health Check & Auto-Recovery
 
@@ -97,11 +127,13 @@ The container runs a built-in self-healing daemon that continuously monitors `wa
 | 1 | 📝 Log, check GOST process | 🟡 "WARP check failed..." |
 | 2 | 🔧 Auto-restart GOST | — |
 | 3 | 🔄 Soft reconnect `disconnect → connect` | 🔧 "WARP soft reconnect" |
-| Unavailable for 10 min | 💥 Verify direct Internet, retry current registration, then fall back to Free | ✅ "WARP recovered as Free" |
+| Unavailable for 10 min | 💥 Verify direct Internet, retry current registration, then fall back to Free (**Free accounts only**) | ✅ "WARP recovered as Free" |
 
 When proxy checks fail, the watchdog first verifies GOST and tries two independent WARP trace endpoints. It preserves the current registration during transient failures and soft reconnects. Before falling back, it disconnects WARP and verifies that the host's direct Internet works, then makes one final attempt with the original registration.
 
-If WARP remains unavailable for 10 minutes while direct Internet is healthy, the watchdog falls back to Free to restore service. WARP+/Teams credentials are not stored and are not automatically restored. If Free registration is temporarily unavailable, GOST remains available through the host's direct connection and registration retries use backoff. Traffic may therefore expose the host egress IP during recovery. Set `HEALTH_FALLBACK_AFTER` to adjust the fallback delay.
+If WARP remains unavailable for 10 minutes while direct Internet is healthy, the watchdog falls back to Free to restore service. **This destructive step only runs for accounts detected as Free**: Plus/Teams registrations are never deleted automatically, they are only reported, because re-creating them means fetching credentials from the dashboard again. An account whose type cannot be determined is treated the same way (no deletion). If Free registration is temporarily unavailable, GOST remains available through the host's direct connection and registration retries use backoff. Traffic may therefore expose the host egress IP during recovery. Set `HEALTH_FALLBACK_AFTER` to adjust the fallback delay.
+
+The container `HEALTHCHECK` answers one question only: **is the proxy port usable right now?** It requires the port to listen and an egress probe to succeed. `warp=off` counts as healthy only in `FAIL_CLOSED=0` (fail-open) mode; with the default `FAIL_CLOSED=1`, a listening port that egresses directly is reported unhealthy. WARP state itself is written to `logs/warp-status.txt` for operators instead of being mixed into the probe, so an external supervisor (Swarm, autoheal, K8s) no longer fights the built-in self-healing.
 
 `warp-svc` and `gost` are long-lived daemons that do not return freed memory. The watchdog recycles them automatically once RSS exceeds `WARP_SVC_RSS_MAX_KB` / `GOST_RSS_MAX_KB` (default 192MB), so a leak can no longer grow the container without bound. `MEM_LIMIT` (default `512m`) is the final safety net. The entrypoint supervises `warp-svc` and restarts it in place if it exits.
 
@@ -128,6 +160,7 @@ Logs are stored in `/var/log/warp-gost/`, bind-mounted to `./logs` next to the c
 | `health-check.log` | 💓 Health check log |
 | `vhwarp.log` | ⚙️ Config tool operation log |
 | `entrypoint.log` | 🚀 Container startup log |
+| `warp-status.txt` | 📊 Live WARP status (cli / account / port / egress / fail-closed) for operators |
 ```bash
 # View health check logs in real time
 docker exec -it vh-warp tail -f /var/log/warp-gost/health-check.log
@@ -138,11 +171,12 @@ docker exec -it vh-warp tail -f /var/log/warp-gost/health-check.log
 ```bash
 docker run -d \
   --name vh-warp \
+  --init \
   --restart=always \
   --cap-add=NET_ADMIN \
   --cap-add=NET_RAW \
   --device=/dev/net/tun \
-  -p 1111:1111 \
+  -p 127.0.0.1:1111:1111 \
   --sysctl net.ipv4.conf.all.src_valid_mark=1 \
   -v $PWD/warp-data:/var/lib/cloudflare-warp \
   uxiaohan/vh-warp:latest
@@ -250,14 +284,46 @@ docker exec -it vh-warp vhwarp
 
 ## 🌐 使用代理
 
-局域网设备配置代理地址即可：
+默认只发布到 `127.0.0.1`，局域网和公网都连不进来：
 
 ```
-SOCKS5:  192.168.x.x:1111
-HTTP:    192.168.x.x:1111
+SOCKS5:  127.0.0.1:1111
+HTTP:    127.0.0.1:1111
 ```
 
-> 端口 1111 为 Mixed 模式，同一端口同时支持 HTTP 和 SOCKS5，客户端无需区分协议类型。已启用 UDP 代理，支持 QUIC/HTTP3、游戏、WebRTC 等场景。
+要共享给其它设备必须显式开放，并且务必同时设认证。在 compose 同目录的 `.env` 里写：
+
+```bash
+PROXY_HOST_BIND=0.0.0.0     # 发布到所有网卡
+PROXY_AUTH=user:pass        # 不设就等于把 WARP 出口送给任何能连到端口的人
+```
+
+> `FAIL_CLOSED=1`（默认）：WARP 没连上时容器内的代理端口会真的关掉，不会在不知情的情况下走宿主机自己的出口。需要旧行为（fail-open）时设 `FAIL_CLOSED=0`。
+>
+> 客户端实际看到的现象（默认端口映射方式）：宿主机那侧的监听 socket 握在 Docker/Kiri 的转发器手里，不是 gost，所以 `ss`/`lsof` 仍显示 `LISTEN`；转发器发现容器内没有后端就立刻中止连接，实测 `curl: (56) Proxy CONNECT aborted`、耗时 0.17 秒。这**不是** TCP connection refused，但也没有流量泄漏。判断健康不要看"端口在监听"，看 `logs/warp-status.txt` 里的 `proxy_listening=` 和 `egress=`。
+>
+> 端口 1111 为 Mixed 模式，同一端口同时支持 HTTP 和 SOCKS5，客户端无需区分协议类型。
+> **默认（桥接 + 端口映射）只支持 TCP。** UDP 中继必须走 host 网络，原因和开关见下面的 [UDP](#-udp-quic--http3--游戏) 一节。
+
+> ⚠️ 认证凭据通过命令行参数传给 gost，容器内 `ps` 可见；本补丁只在日志里做了脱敏。多租户场景请自行换成配置文件方式。
+
+## 🔌 UDP（QUIC / HTTP3 / 游戏）
+
+SOCKS5 的 UDP 中继**无法通过端口映射工作**。每次 `UDP ASSOCIATE` 都会新建一个随机端口的中继套接字，绑定在容器自己的地址上（实测返回 `172.17.0.2:52065`）。Docker 只映射固定的 `1111`，客户端被告知去连一个它根本到不了的地址——这就是原来"已启用 UDP"这句承诺站不住的原因。
+
+让容器共享宿主机网络栈就能解决，随机中继端口落在宿主机网络上，客户端可达：
+
+```bash
+docker compose -f docker-compose.host.yml up -d
+```
+
+| 宿主机 | `GOST_LISTEN` | 客户端连 |
+|---|---|---|
+| Linux 本机自用 | `127.0.0.1`（默认） | `127.0.0.1:1111` |
+| Linux 局域网共享 | `0.0.0.0` + `PROXY_AUTH` | `<宿主机IP>:1111` |
+| macOS + Kiri / Colima | `0.0.0.0` | 虚拟机地址（Kiri 上是 `192.168.64.2:1111`） |
+
+UDP 中继由 gost 的 `udp=true` 开启；中继端口仍是随机的，所以只有能直连宿主网络的客户端才用得上 UDP，隔一层 NAT 的远程客户端依然不行。
 
 ## 💓 心跳检测与自愈
 
@@ -268,11 +334,13 @@ HTTP:    192.168.x.x:1111
 | 1 | 📝 记录日志，检测 GOST 进程存活 | 🟡 "WARP 检测异常..." |
 | GOST 异常 | 🔧 自动重启 GOST | — |
 | 3 | 🔄 软重连 `disconnect → connect` | 🔧 "WARP 软重连" |
-| 持续不可用 10 分钟 | 💥 验证直连、最后重试原注册，再回退 Free | ✅ "WARP 已恢复为 Free" |
+| 持续不可用 10 分钟 | 💥 验证直连、最后重试原注册，再回退 Free（**仅 Free 账户**） | ✅ "WARP 已恢复为 Free" |
 
 代理检测失败时先检查 GOST，并使用两个独立 WARP trace 端点复核。短暂异常只执行保留注册的软重连。回退前会断开 WARP 验证宿主直连网络，再使用原注册做最后一次连接尝试；宿主网络本身异常时不会删除注册。
 
-当 WARP 持续不可用 10 分钟、宿主直连正常且原注册最后重连仍失败时，系统才回退到 Free。WARP+/Teams 凭据不会保存，也不会自动恢复。Free 注册 API 暂时不可用时，GOST 保持宿主直连并使用退避策略重试；恢复期间流量可能暴露服务器真实出口 IP。可通过 `HEALTH_FALLBACK_AFTER` 调整回退时间。
+当 WARP 持续不可用 10 分钟、宿主直连正常且原注册最后重连仍失败时，系统才回退到 Free。**这个会删除注册的破坏性动作只对识别为 Free 的账户执行**：Plus/Teams 的注册不会被自动删除，只做告警（重建意味着要回后台重新取凭据）；账户类型无法判断时同样不删。Free 注册 API 暂时不可用时，GOST 保持宿主直连并使用退避策略重试；恢复期间流量可能暴露服务器真实出口 IP。可通过 `HEALTH_FALLBACK_AFTER` 调整回退时间。
+
+容器的 `HEALTHCHECK` 现在只回答一个问题：**代理端口此刻能不能用**。它要求端口在监听且出口探测成功；`warp=off` 只有 `FAIL_CLOSED=0`（fail-open）时才算健康，默认 `FAIL_CLOSED=1` 下"端口开着但出口是直连"会被判为不健康。WARP 自身状态改为写入 `logs/warp-status.txt` 供运维查看，不再混进探针，避免接 Swarm/autoheal/K8s 时和内置自愈互相打架。
 
 `warp-svc` 与 `gost` 都是长期驻留的守护进程，不会主动归还已释放的内存。心跳检测会在其 RSS 超过 `WARP_SVC_RSS_MAX_KB` / `GOST_RSS_MAX_KB`（默认 192MB）时自动重启进程回收内存，使泄漏无法无限增长；`MEM_LIMIT`（默认 `512m`）是最后的硬上限兜底。entrypoint 会监督 `warp-svc`，进程退出后就地拉起，容器不再整体重启。
 
@@ -299,6 +367,7 @@ Cloudflare One Client 2026.6 及更高版本注册和同步设置需要放行 `a
 | `health-check.log` | 💓 心跳检测日志 |
 | `vhwarp.log` | ⚙️ 配置工具操作日志 |
 | `entrypoint.log` | 🚀 容器启动日志 |
+| `warp-status.txt` | 📊 WARP 实时状态（cli/账户/端口/出口/fail-closed），供运维查看 |
 
 ```bash
 # 实时查看健康检测日志
@@ -310,11 +379,12 @@ docker exec -it vh-warp tail -f /var/log/warp-gost/health-check.log
 ```bash
 docker run -d \
   --name vh-warp \
+  --init \
   --restart=always \
   --cap-add=NET_ADMIN \
   --cap-add=NET_RAW \
   --device=/dev/net/tun \
-  -p 1111:1111 \
+  -p 127.0.0.1:1111:1111 \
   --sysctl net.ipv4.conf.all.src_valid_mark=1 \
   -v $PWD/warp-data:/var/lib/cloudflare-warp \
   uxiaohan/vh-warp:latest
